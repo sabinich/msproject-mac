@@ -2,14 +2,19 @@
 
 #include "cfb_writer.h"
 
+#include <cerrno>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <system_error>
 
 #if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
 #include <process.h>
+#include <sys/stat.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -66,23 +71,63 @@ void write_file_atomically(std::string const& path,
 
     try {
         {
-            std::ofstream output(temp, std::ios::binary | std::ios::trunc);
-            if (!output) {
+            /* RW33-1 / R33-8: create the temporary file exclusively, so a file
+             * already sitting at <target>.tmp-<pid> (a stale temp from an
+             * earlier crash with the same pid, or a file the caller owns) is
+             * never truncated, overwritten or removed.  `created` becomes true
+             * only after this exclusive create succeeds. */
+#if defined(_WIN32)
+            int const fd = ::_open(temp.c_str(),
+                                    _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
+                                    _S_IREAD | _S_IWRITE);
+#else
+            int const fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0666);
+#endif
+            if (fd < 0) {
                 throw Error("cannot write '" + path + "': the temporary file '" +
                             temp + "' cannot be created; the target is unchanged");
             }
             created = true;
-            if (!bytes.empty()) {
-                output.write(reinterpret_cast<char const*>(bytes.data()),
-                             static_cast<std::streamsize>(bytes.size()));
+            std::size_t offset = 0;
+            while (offset < bytes.size()) {
+                std::size_t const remaining = bytes.size() - offset;
+                std::size_t const chunk =
+                    remaining > (1u << 30) ? (1u << 30) : remaining;
+#if defined(_WIN32)
+                int const written = ::_write(
+                    fd, bytes.data() + offset, static_cast<unsigned int>(chunk));
+#else
+                ssize_t const written = ::write(fd, bytes.data() + offset, chunk);
+#endif
+                if (written < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+#if defined(_WIN32)
+                    ::_close(fd);
+#else
+                    ::close(fd);
+#endif
+                    throw Error("short write to '" + temp +
+                                "'; the target '" + path + "' is unchanged");
+                }
+                if (written == 0) {
+#if defined(_WIN32)
+                    ::_close(fd);
+#else
+                    ::close(fd);
+#endif
+                    throw Error("short write to '" + temp +
+                                "'; the target '" + path + "' is unchanged");
+                }
+                offset += static_cast<std::size_t>(written);
             }
-            output.flush();
-            if (!output) {
-                throw Error("short write to '" + temp +
-                            "'; the target '" + path + "' is unchanged");
-            }
-            output.close();
-            if (!output) {
+#if defined(_WIN32)
+            int const close_result = ::_close(fd);
+#else
+            int const close_result = ::close(fd);
+#endif
+            if (close_result != 0) {
                 throw Error("cannot close '" + temp + "'; the target '" + path +
                             "' is unchanged");
             }

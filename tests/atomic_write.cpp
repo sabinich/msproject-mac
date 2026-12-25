@@ -172,6 +172,41 @@ int main() {
                     "atomic_temp_path is <target>.tmp-<pid> beside the target");
         }
 
+        /* --- 3b. an existing regular file at the temporary name -------------
+         * RW33-1 / R33-8: the temporary file must be created exclusively.  A
+         * stale temp from an earlier crash with the same pid (or any file the
+         * caller owns at that name) must not be truncated, overwritten or
+         * deleted: the write is refused and that file is left untouched. */
+        {
+            std::filesystem::path const target = out / "atomic-foreign-temp.mpp";
+            write_raw(target, "the previous contents");
+            std::vector<std::uint8_t> const before = file_bytes(target);
+            std::filesystem::path const temp = expected_temp_path(target);
+            std::filesystem::remove_all(temp);
+            write_raw(temp, "foreign temporary contents");
+            std::vector<std::uint8_t> const foreign_before = file_bytes(temp);
+
+            bool threw = false;
+            std::string message;
+            try {
+                mppwrite::write_file_atomically(target.string(),
+                                                 std::vector<std::uint8_t>{1, 2, 3, 4, 5});
+            } catch (std::exception const& error) {
+                threw = true;
+                message = error.what();
+            }
+            t.check(threw,
+                    "a pre-existing file at the temporary name makes the write fail");
+            t.check(threw && message.find("cannot be created") != std::string::npos,
+                    "the refusal names the temporary file: " + message);
+            t.check(file_bytes(target) == before,
+                    "the target is byte-identical when the temporary name is occupied");
+            t.check(std::filesystem::is_regular_file(temp) &&
+                        file_bytes(temp) == foreign_before,
+                    "the pre-existing file at the temporary name is left untouched");
+            std::filesystem::remove_all(temp);
+        }
+
         /* --- 4. an injected re-read mismatch -------------------------------- */
         {
             std::filesystem::path const target = out / "atomic-mismatch.mpp";
