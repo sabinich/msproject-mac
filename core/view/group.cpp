@@ -152,6 +152,10 @@ Derived derive(const Value& value, GroupInterval interval) {
     if (interval == GroupInterval::Percent) {
         double number = 0.0;
         if (numeric_value(value, number)) {
+            if (!std::isfinite(number) || number < 0.0 || number > 100.0) {
+                result.label = "(none)";
+                return result;
+            }
             int bucket = static_cast<int>(std::floor(number / 10.0));
             if (bucket < 0) {
                 bucket = 0;

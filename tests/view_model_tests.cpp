@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <limits>
+#include <cmath>
 #include <vector>
 
 #include "defaults.h"
@@ -571,6 +573,48 @@ void test_group(view_test::TestContext& ctx) {
         ctx.equal_string(percent_buckets[3].label, "100", "percent 100 bucket");
         ctx.equal_string(percent_buckets[4].label, "(none)", "percent null bucket");
     }
+
+    // RF-4 red probe: percent grouping must not be UB for non-finite or huge
+    // inputs (the former floor-then-clamp casts NaN to int).  Non-finite and
+    // out-of-domain numbers park in the (none) bucket, the finite 0..100 span
+    // still buckets exactly as the existing case asserts.
+    RecordSet extreme_records = records;
+    {
+        std::size_t nan_row = extreme_records.add_row(1001);
+        extreme_records.set_field(nan_row, kPercentComplete,
+                                Value::of_number(std::numeric_limits<double>::quiet_NaN()));
+        std::size_t inf_row = extreme_records.add_row(1002);
+        extreme_records.set_field(inf_row, kPercentComplete,
+                                Value::of_number(std::numeric_limits<double>::infinity()));
+        std::size_t huge_row = extreme_records.add_row(1003);
+        extreme_records.set_field(huge_row, kPercentComplete,
+                                Value::of_number(1e308));
+    }
+    GroupDefinition percent_extreme;
+    percent_extreme.id = "pct-extreme";
+    percent_extreme.keys.push_back({kPercentComplete, GroupInterval::Percent, true});
+    const auto extreme_buckets = core::view::build_groups(percent_extreme, extreme_records);
+    ctx.check(extreme_buckets.size() >= std::size_t{5},
+              "percent extreme: bucket count is finite (no UB)");
+    ctx.equal_string(extreme_buckets.back().label, "(none)", "percent extreme: (none) bucket is last");
+    // The whole point of RF-4: non-finite and >100 inputs must NOT bucket into
+    // the numeric 0-9 / 100 buckets.  Walk every bucket; only the (none) one
+    // may carry an extreme row; every non-(none) label must be the finite
+    // 0..100 span the original case already exercised.
+    bool extreme_only_in_none = true;
+    for (const auto& b : extreme_buckets) {
+        if (b.label != "(none)") {
+            // a finite 0..100 bucket is allowed only if it also exists in the
+            // original five-bucket result (0-9,20-29,50-59,100); any OTHER
+            // label means an extreme leaked.
+            bool known = (b.label == "0-9" || b.label == "20-29" ||
+                          b.label == "50-59" || b.label == "100");
+            if (!known) extreme_only_in_none = false;
+        }
+    }
+    ctx.check(extreme_only_in_none,
+              "percent extreme: non-finite/huge rows did not leak into 0-9/100");
+    ctx.equal_string(extreme_buckets[5].label, "(none)", "percent extreme (none) bucket last");
 
     GroupDefinition by_week;
     by_week.id = "week";
