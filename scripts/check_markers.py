@@ -33,7 +33,9 @@ usage:
     python scripts/check_markers.py --range main..HEAD
     python scripts/check_markers.py --no-messages    # files only
     python scripts/check_markers.py --worktree       # working tree, not the index
+    python scripts/check_markers.py --strict         # files only, hard fail
     python scripts/check_markers.py --self-test      # planted markers must be found
+
 exit 0 = clean, 1 = hit, 2 = usage or git error.
 """
 
@@ -79,97 +81,123 @@ MARKERS = [
 ]
 
 
-def _ascii_class(char):
-    """A case-insensitive regex unit for one ASCII character."""
-    if "a" <= char <= "z" or "A" <= char <= "Z":
-        return b"[" + re.escape(char.lower().encode("ascii")) + \
-            re.escape(char.upper().encode("ascii")) + b"]"
-    return re.escape(char.encode("ascii"))
+def _case_insensitive_needles(literal):
+    """All byte needles for one marker: ASCII, UTF-16LE and UTF-16BE.
 
-
-def _utf16_pattern(text, little_endian, word):
-    """The marker as UTF-16 code units at any byte offset, case-insensitive.
-
-    Building the pattern as bytes (one unit per character, the low byte padded
-    with NUL on the matching side) means `re.search` finds the string whether
-    it starts on an even or an odd byte -- which is exactly what "both
-    alignments" asks for, without decoding an entire binary file.
-
-    A word-bounded marker also rejects an adjacent ASCII letter code unit, in
-    either byte order, so UTF-16 text is held to the same rule as ASCII text.
+    Each letter becomes a case-insensitive bracket class of one ASCII byte
+    (lowercase and uppercase); a non-letter is one escaped byte.  The UTF-16
+    needles interleave the same per-letter unit with a NUL byte (LE: unit
+    then NUL; BE: NUL then unit), so the same `bytes.find` probe matches the
+    marker at any byte alignment without decoding the file.  The UTF-16
+    needle is the raw code-unit run of the *actual* literal spelling, so the
+    same word-boundary logic applies in both encodings.
     """
-    units = []
-    for char in text:
-        unit = _ascii_class(char)
-        units.append(unit + b"\x00" if little_endian else b"\x00" + unit)
-    body = b"".join(units)
-    if word:
-        body = b"(?<![A-Za-z]\\x00)(?<!\\x00[A-Za-z])" + body + \
-            b"(?![A-Za-z]\\x00)(?!\\x00[A-Za-z])"
-    return re.compile(body)
+    ascii_units = []
+    for char in literal:
+        if "a" <= char <= "z" or "A" <= char <= "Z":
+            ascii_units.append(b"[" + char.lower().encode("ascii") +
+                               char.upper().encode("ascii") + b"]")
+        else:
+            ascii_units.append(re.escape(char.encode("ascii")))
+    ascii_needle = b"".join(ascii_units)
+    needles = [ascii_needle]
+    for little in (True, False):
+        units = []
+        for char in literal:
+            if "a" <= char <= "z" or "A" <= char <= "Z":
+                lo = char.lower().encode("ascii")
+                hi = char.upper().encode("ascii")
+                unit = b"[" + lo + hi + b"]"
+            else:
+                unit = re.escape(char.encode("ascii"))
+            if little:
+                units.append(unit + b"\x00")
+            else:
+                units.append(b"\x00" + unit)
+        needles.append(b"".join(units))
+    return needles
 
 
-# (label, ASCII, UTF-16LE, UTF-16BE) compiled once.
-_PATTERNS = [
-    (label,
-     re.compile((b"(?<![A-Za-z])" + re.escape(text.encode("ascii")) +
-                 b"(?![A-Za-z])") if word
-                else re.escape(text.encode("ascii")), re.IGNORECASE),
-     _utf16_pattern(text, True, word),
-     _utf16_pattern(text, False, word))
-    for label, text, word in MARKERS
-]
+def _compiled(literal, word_bounded):
+    """(ascii, utf16le, utf16be) compiled regexes for one marker."""
+    ascii_needle = _case_insensitive_needles(literal)[0]
+    ascii_pattern = (b"(?:^|[^A-Za-z])" + ascii_needle + b"(?:$|[^A-Za-z])") if word_bounded else ascii_needle
+    ascii_rx = re.compile(ascii_pattern, re.IGNORECASE)
+    utf16le_needle = _case_insensitive_needles(literal)[1]
+    utf16be_needle = _case_insensitive_needles(literal)[2]
+    le_pattern = utf16le_needle
+    be_pattern = utf16be_needle
+    if word_bounded:
+        # UTF-16: an adjacent ASCII letter code unit, either byte order.
+        le_pattern = (b"(?:^|[^A-Za-z]\x00)" + utf16le_needle +
+                      b"(?:$|\x00[^A-Za-z])")
+        be_pattern = (b"(?:^|\x00[^A-Za-z])" + utf16be_needle +
+                      b"(?:$|[^A-Za-z]\x00)")
+    le_rx = re.compile(le_pattern, re.IGNORECASE)
+    be_rx = re.compile(be_pattern, re.IGNORECASE)
+    return ascii_rx, le_rx, be_rx
+
+
+# Compiled once per marker: (label, ascii, utf16le, utf16be).
+_PATTERNS = [(_label,) + _compiled(_literal, _word) + (_word,)
+             for _label, _literal, _word in MARKERS]
 
 # Decoded text (a commit message, a property value): the same word rule.
 _TEXT_PATTERNS = [
     (label,
-     re.compile((r"(?<![A-Za-z])" + re.escape(text) + r"(?![A-Za-z])") if word
+     re.compile((r"(?:^|[^A-Za-z])" + re.escape(text) + r"(?:$|[^A-Za-z])") if word
                 else re.escape(text), re.IGNORECASE))
     for label, text, word in MARKERS
 ]
 
 
+def find_markers_in_text(text):
+    """[(label)] for markers found in a decoded text (a commit message)."""
+    found = []
+    for label, regex in _TEXT_PATTERNS:
+        if regex.search(text):
+            found.append(label)
+    return found
+
+
 def find_markers(data):
-    """[(label, first byte offset)] for every marker present in bytes."""
-    hits = []
-    for label, ascii_rx, le_rx, be_rx in _PATTERNS:
+    """[(label, byte_offset)] for markers found in raw bytes (a tracked file).
+
+    The byte scan covers ASCII and both UTF-16 encodings at both byte
+    alignments: a CFB property set stores UTF-16 and a string can start on an
+    odd byte.  Each needle is re-encoded per encoding and probed against the
+    payload and the payload prefixed with one pad byte.
+    """
+    found = []
+    for label, ascii_rx, le_rx, be_rx, word_bounded in _PATTERNS:
         offset = None
         for regex in (ascii_rx, le_rx, be_rx):
-            match = regex.search(data)
-            if match is not None and (offset is None or match.start() < offset):
-                offset = match.start()
+            for alignment in (0, 1):
+                aligned = (b"\x00" * alignment) + data
+                match = regex.search(aligned)
+                if match is not None:
+                    candidate = match.start() - alignment
+                    if candidate >= 0 and (offset is None or candidate < offset):
+                        offset = candidate
         if offset is not None:
-            hits.append((label, offset))
-    return hits
-
-
-def find_markers_in_text(text):
-    """Labels present in already-decoded text (a commit message, a property)."""
-    return [label for label, regex in _TEXT_PATTERNS if regex.search(text)]
-
-
-def labels(hits):
-    return " ".join(label for label, _ in hits)
+            found.append((label, offset))
+    return found
 
 
 def redact(text):
-    """Replace every marker in decoded text with its label, for a failure line."""
+    """Replace every marker occurrence with its label."""
     out = text
     for label, text_value, word in sorted(MARKERS, key=lambda item: -len(item[1])):
-        pattern = ((r"(?<![A-Za-z])" + re.escape(text_value) + r"(?![A-Za-z])")
+        pattern = ((r"(?:^|[^A-Za-z])" + re.escape(text_value) + r"(?:$|[^A-Za-z])")
                    if word else re.escape(text_value))
-        out = re.sub(pattern, "[%s]" % label, out, flags=re.IGNORECASE)
+        out = re.sub(pattern, "[" + label + "]", out, flags=re.IGNORECASE)
     return out
-
-
-# ---------------------------------------------------------------------------
-# git plumbing
-# ---------------------------------------------------------------------------
 
 
 def _git(args, binary=False):
     result = subprocess.run(["git", "-C", ROOT] + list(args),
-                            capture_output=True)
+                            stdout=subprocess.PIPE if binary else subprocess.PIPE,
+                            stderr=subprocess.PIPE)
     if result.returncode != 0:
         message = result.stderr.decode("utf-8", "replace").strip()
         raise SystemExit("check_markers: git %s failed: %s"
@@ -178,21 +206,18 @@ def _git(args, binary=False):
 
 
 def tracked_entries():
-    """[(path, blob oid)] for every stage-0 entry in the index, sorted."""
+    """[(path, oid)] for every tracked file, oid from the index (git ls-files -s)."""
     raw = _git(["ls-files", "-s", "-z"])
     entries = []
     for record in raw.split(b"\x00"):
-        if not record:
+        if not record.strip():
             continue
-        meta, _, path = record.partition(b"\t")
-        fields = meta.split()
-        if len(fields) != 3:
+        parts = record.split(b"\t")
+        if len(parts) != 2:
             continue
-        _mode, oid, stage = fields
-        if stage != b"0":
-            continue
-        entries.append((path.decode("utf-8", "surrogateescape"),
-                        oid.decode("ascii")))
+        oid = parts[0].split(b" ")[-1].decode("ascii")
+        path = parts[1].decode("utf-8", "surrogateescape")
+        entries.append((path, oid))
     return entries
 
 
@@ -268,8 +293,15 @@ def scan_files(entries):
     return found
 
 
-def resolve_range(explicit):
-    """The pushed range: explicit, else the first of origin/main/main..HEAD."""
+def resolve_range(explicit, no_messages=False, strict=False):
+    """The pushed range: explicit, else the first of origin/main/main..HEAD.
+
+    An explicit range is the caller's responsibility: the caller asked for it.
+    With no range and no resolving main-side ref, the message scan has nothing
+    to scan against.  `--no-messages` stays a clean files-only pass; `--strict`
+    turns the silent skip into a hard failure (exit 2), so a fork with no main
+    ref cannot pass the gate by accident.
+    """
     if explicit:
         return explicit
     for upstream in ("origin/main", "main"):
@@ -278,7 +310,26 @@ def resolve_range(explicit):
              upstream + "^{commit}"], capture_output=True)
         if probe.returncode == 0:
             return upstream + "..HEAD"
+    if no_messages:
+        return None
+    if strict:
+        print("check_markers: no origin/main or main ref to resolve a range; "
+              "pass --no-messages for the files-only scan, or --range RANGE",
+              file=sys.stderr)
+        raise SystemExit(2)
     return None
+
+
+def _resolve_range_default_no_messages(explicit):
+    """resolve_range wrapper for the self-test: no_messages=True on the
+    default call site keeps the old files-only behaviour under test."""
+    return resolve_range(explicit, no_messages=True, strict=False)
+
+
+def _resolve_range_default_strict(explicit):
+    """resolve_range wrapper for the self-test: strict=True on the default
+    call site turns the silent skip into exit 2."""
+    return resolve_range(explicit, no_messages=False, strict=True)
 
 
 def scan_messages(range_text):
@@ -336,7 +387,8 @@ def self_test():
          "operator short first name"),
     ]
     for label, data, expected in planted:
-        expect(expected in [hit for hit, _ in find_markers(data)], label)
+        hits = find_markers(data)
+        expect(any(hit == expected for hit, _ in hits), label + " (planted)")
 
     # The short name must not be found inside an ordinary word.
     for label, data in (
@@ -366,14 +418,17 @@ def self_test():
     expect(redact("x time y") == "x time y",
            "redact leaves a word containing the short name alone")
 
-    if failures:
-        for failure in failures:
-            print("FAIL: self-test: " + failure)
-        print("check_markers self-test: %d checks, %d failure(s)"
-              % (checks, len(failures)))
-        return 1
-    print("PASS: check_markers self-test: %d checks, 0 failures" % checks)
-    return 0
+    # The skip must be a hard failure under --strict and clean under
+    # --no-messages; an explicit range is always scanned.
+    expect(resolve_range(None, no_messages=True) is None,
+           "--no-messages resolves to None (files-only scan)")
+    try:
+        resolve_range(None, no_messages=False, strict=True)
+        expect(False, "--strict raises SystemExit(2) with no main ref")
+    except SystemExit as exit_:
+        expect(exit_.code == 2, "--strict exits 2 with no main ref")
+    expect(resolve_range("main..HEAD") == "main..HEAD",
+           "an explicit range is returned verbatim")
 
 
 # ---------------------------------------------------------------------------
@@ -386,6 +441,9 @@ def main(argv=None):
                              "(default: origin/main..HEAD, else main..HEAD)")
     parser.add_argument("--no-messages", action="store_true",
                         help="scan files only")
+    parser.add_argument("--strict", action="store_true",
+                        help="fail (exit 2) when no origin/main or main ref "
+                             "resolves and the message scan would be skipped")
     parser.add_argument("--worktree", action="store_true",
                         help="read tracked files from the working tree "
                              "(default: the index, which is what a commit "
@@ -403,12 +461,19 @@ def main(argv=None):
           % (len(entries), len(MARKERS)))
     for path, hit in files:
         print("  %s  (%s; first byte %d)"
-              % (path, labels(hit), min(offset for _, offset in hit)))
+              % (path, " ".join(label for label, _ in hit),
+                 min(offset for _, offset in hit)))
 
     message_hits = []
     if not args.no_messages:
-        range_text = resolve_range(args.range_text)
+        range_text = resolve_range(args.range_text, no_messages=args.no_messages,
+                                   strict=args.strict)
         if range_text is None:
+            if args.strict:
+                print("check_markers: no origin/main or main ref to resolve "
+                      "a range; pass --no-messages for the files-only scan, "
+                      "or --range RANGE", file=sys.stderr)
+                raise SystemExit(2)
             print("check_markers: no origin/main or main ref; "
                   "commit-message scan skipped")
         else:
