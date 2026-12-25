@@ -126,8 +126,15 @@ if(MPP_BUILD_TESTS)
         MPP_W45_TEST_OUT_MIRROR="${MPP_W45_TEST_OUT_MIRROR}"
     )
     add_test(NAME mpp_tombstone COMMAND mpp_tombstone_tests)
+    # mpp_tombstone consumes the W45 fixtures emitted by
+    # mppwrite_roundtrip_add_delete (writer_fixture_dir() in
+    # tests/mpp_tombstone_tests.cpp) and now fails when they are absent, so the
+    # consumer must run after the producer on a clean checkout.  The dependency
+    # is ignored by ctest when the writer test is not part of the build
+    # (standalone core/mpp configure).
     set_tests_properties(mpp_tombstone PROPERTIES
         WORKING_DIRECTORY "${MPP_REPO_ROOT}"
+        DEPENDS mppwrite_roundtrip_add_delete
     )
 
     # ---- W40: malformed-input coverage.  The fixtures are generated in memory,

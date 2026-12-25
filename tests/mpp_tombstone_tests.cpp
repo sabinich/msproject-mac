@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -164,12 +165,15 @@ void check_fixture(TestContext& t, std::string const& path,
     if (!fixture::present(path)) {
         if (source == FixtureSource::corpus) {
             fixture::corpus_absent(path);
-        } else {
-            std::cout << "SKIP: generated fixture absent (run "
-                         "mppwrite_roundtrip_add_delete first): "
-                      << path << "\n";
+            return;
         }
-        return;
+        // generated fixtures are produced by this build tree's writer; a
+        // committed gate must not pass while they are absent.  name the path.
+        std::printf("FAIL: generated fixture absent (run "
+                    "mppwrite_roundtrip_add_delete first): %s\n",
+                    path.c_str());
+        std::fflush(stdout);
+        std::exit(1);
     }
     mpp::Document const document = mpp::load_file(path);
     t.equal(document.tasks.size(), live_uids.size(),
@@ -213,11 +217,11 @@ void test_project_fixtures(TestContext& t) {
 void test_writer_fixtures(TestContext& t) {
     std::string const dir = writer_fixture_dir();
     if (dir.empty()) {
-        std::cout << "SKIP: W45 writer fixtures absent (run "
-                     "mppwrite_roundtrip_add_delete first); looked in "
-                  << MPP_W45_TEST_OUT_TOP << " and " << MPP_W45_TEST_OUT_MIRROR
-                  << "\n";
-        return;
+        std::printf("FAIL: W45 writer fixtures absent (run "
+                    "mppwrite_roundtrip_add_delete first); looked in %s and %s\n",
+                    MPP_W45_TEST_OUT_TOP, MPP_W45_TEST_OUT_MIRROR);
+        std::fflush(stdout);
+        std::exit(1);
     }
     check_fixture(t, join(dir, "w45-add.mpp"), "w45-add (one appended task)",
                   {1, 2, 3, 4}, {}, FixtureSource::generated);

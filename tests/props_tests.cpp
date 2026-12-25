@@ -1076,7 +1076,13 @@ int main() {
 #ifdef PROPS_HAVE_MPP_CFB
     test_writer_base_mpp();
 #else
-    std::printf("SKIP: writer base .mpp case (core/mpp CFB layer not linked)\n");
+    // core/mpp is part of this repository and the writer base .mpp fixture
+    // (tests/data/synthetic-base.mpp) is committed, so a missing CFB layer
+    // is a broken build, not a skip: the case must never pass unrun.
+    std::printf("FAIL: writer base .mpp case skipped (core/mpp CFB layer not "
+                "linked; PROPS_HAVE_MPP_CFB is not defined)\n");
+    std::fflush(stdout);
+    std::exit(1);
 #endif
     test_optional_corpus_blob();
 
